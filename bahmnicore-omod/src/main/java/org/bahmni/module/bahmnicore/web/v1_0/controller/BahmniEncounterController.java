@@ -1,7 +1,9 @@
 package org.bahmni.module.bahmnicore.web.v1_0.controller;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.log4j.LogManager;
 import org.apache.log4j.Logger;
+import org.bahmni.module.bahmnicore.service.PatientSaveLockService;
 import org.bahmni.module.bahmnicore.web.v1_0.VisitClosedException;
 import org.openmrs.Encounter;
 import org.openmrs.Visit;
@@ -11,6 +13,7 @@ import org.openmrs.module.bahmniemrapi.encountertransaction.contract.BahmniEncou
 import org.openmrs.module.bahmniemrapi.encountertransaction.contract.BahmniEncounterTransaction;
 import org.openmrs.module.bahmniemrapi.encountertransaction.exception.FormObsConflictException;
 import org.openmrs.module.bahmniemrapi.encountertransaction.mapper.BahmniEncounterTransactionMapper;
+import org.openmrs.module.bahmniemrapi.encountertransaction.validator.FormObsConflictChecker;
 import org.openmrs.module.bahmniemrapi.encountertransaction.service.BahmniEncounterTransactionService;
 import org.openmrs.module.emrapi.encounter.EmrEncounterService;
 import org.openmrs.module.emrapi.encounter.EncounterTransactionMapper;
@@ -38,6 +41,7 @@ public class BahmniEncounterController extends BaseRestController {
     private EncounterTransactionMapper encounterTransactionMapper;
     private BahmniEncounterTransactionService bahmniEncounterTransactionService;
     private BahmniEncounterTransactionMapper bahmniEncounterTransactionMapper;
+    private PatientSaveLockService patientSaveLockService;
     private static Logger logger = LogManager.getLogger(BahmniEncounterController.class);
 
     public BahmniEncounterController() {
@@ -53,6 +57,11 @@ public class BahmniEncounterController extends BaseRestController {
         this.encounterTransactionMapper = encounterTransactionMapper;
         this.bahmniEncounterTransactionService = bahmniEncounterTransactionService;
         this.bahmniEncounterTransactionMapper = bahmniEncounterTransactionMapper;
+    }
+
+    @Autowired(required = false)
+    public void setPatientSaveLockService(PatientSaveLockService patientSaveLockService) {
+        this.patientSaveLockService = patientSaveLockService;
     }
 
     @RequestMapping(method = RequestMethod.GET, value = "/{uuid}")
@@ -94,8 +103,21 @@ public class BahmniEncounterController extends BaseRestController {
     @ResponseBody
     @Transactional
     public BahmniEncounterTransaction update(@RequestBody BahmniEncounterTransaction bahmniEncounterTransaction) {
+        lockPatientWhenSavingFormObservations(bahmniEncounterTransaction);
         setUuidsForObservations(bahmniEncounterTransaction.getObservations());
         return bahmniEncounterTransactionService.save(bahmniEncounterTransaction);
+    }
+
+    /**
+     * Saves of the same patient's form observations run one after the other, so that the duplicate form observation check
+     * made during the save sees everything a concurrent save has already committed. Must stay the first thing done in
+     * this transaction.
+     */
+    private void lockPatientWhenSavingFormObservations(BahmniEncounterTransaction bahmniEncounterTransaction) {
+        if (patientSaveLockService != null && StringUtils.isNotBlank(bahmniEncounterTransaction.getPatientUuid())
+                && FormObsConflictChecker.hasFormObservations(bahmniEncounterTransaction.getObservations())) {
+            patientSaveLockService.lock(bahmniEncounterTransaction.getPatientUuid());
+        }
     }
 
     public BahmniEncounterTransaction get(String encounterUuid) {

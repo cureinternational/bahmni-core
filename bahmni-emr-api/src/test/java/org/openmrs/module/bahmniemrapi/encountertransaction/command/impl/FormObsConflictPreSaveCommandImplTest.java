@@ -184,6 +184,68 @@ public class FormObsConflictPreSaveCommandImplTest {
         }
     }
 
+    @Test
+    public void shouldAllowAddingASelectionToAMultiSelectFieldWhenThePayloadSendsTheExistingSelections() {
+        existingObs("selection-a", "Form.1/7-0", "answerConcept");
+        BahmniEncounterTransaction transaction = transaction(ENCOUNTER_UUID,
+                obsWithUuid("selection-a", "Form.1/7-0", "answerConcept"), newObs("Form.1/7-0", "answerConcept"));
+
+        assertSame(transaction, command.update(transaction));
+    }
+
+    @Test
+    public void shouldRejectANewSelectionWhenAnotherTabAlreadyAddedASelectionThisPayloadDoesNotKnow() {
+        existingObs("selection-a", "Form.1/7-0", "answerConcept");
+        existingObs("selection-b-from-other-tab", "Form.1/7-0", "answerConcept");
+
+        try {
+            command.update(transaction(ENCOUNTER_UUID,
+                    obsWithUuid("selection-a", "Form.1/7-0", "answerConcept"), newObs("Form.1/7-0", "answerConcept")));
+            fail("expected a conflict");
+        } catch (FormObsConflictException e) {
+            assertEquals(Collections.singletonList("Form.1/7-0"), e.getConflictingFieldPaths());
+        }
+    }
+
+    @Test
+    public void shouldRejectAPayloadThatCarriesTheSameObsUuidUnderTwoParents() {
+        BahmniObservation firstGroup = obsWithUuid("group-1", "Form.1/5-0", "group");
+        firstGroup.setGroupMembers(Collections.singletonList(obsWithUuid("shared-uuid", "Form.1/5/6-0", "c1")));
+        BahmniObservation secondGroup = obsWithUuid("group-2", "Form.1/5-0", "group");
+        secondGroup.setGroupMembers(Collections.singletonList(obsWithUuid("shared-uuid", "Form.1/5/6-0", "c1")));
+        existingObs("group-1", "Form.1/5-0", "group");
+        existingObs("group-2", "Form.1/5-0", "group");
+
+        try {
+            command.update(transaction(ENCOUNTER_UUID, firstGroup, secondGroup));
+            fail("expected a conflict");
+        } catch (FormObsConflictException e) {
+            assertEquals(Collections.singletonList("Form.1/5/6-0"), e.getConflictingFieldPaths());
+        }
+    }
+
+    @Test
+    public void shouldRejectARepeatedObsUuidEvenWhenThereIsNoEncounterYet() {
+        try {
+            command.update(transaction(null, obsWithUuid("same", "Form.1/1-0", "c1"), obsWithUuid("same", "Form.1/2-0", "c2")));
+            fail("expected a conflict");
+        } catch (FormObsConflictException e) {
+            // observations are held in a sorted set, so which of the two occurrences is reported is not fixed
+            assertEquals(1, e.getConflictingFieldPaths().size());
+            assertTrue(Arrays.asList("Form.1/1-0", "Form.1/2-0").contains(e.getConflictingFieldPaths().get(0)));
+        }
+    }
+
+    @Test
+    public void shouldNotTreatObsWithoutAUuidAsRepeated() {
+        BahmniEncounterTransaction transaction = transaction(null, newObs("Form.1/1-0", "c1"), newObs("Form.1/2-0", "c2"), newObs("Form.1/3-0", "c3"));
+        for (BahmniObservation observation : transaction.getObservations()) {
+            observation.setUuid(null);
+        }
+
+        assertSame(transaction, command.update(transaction));
+    }
+
     private Obs existingObs(String uuid, String formFieldPath, String conceptUuid) {
         Obs obs = obs(uuid, formFieldPath, conceptUuid);
         encounter.addObs(obs);
