@@ -1,5 +1,6 @@
 package org.bahmni.module.bahmnicore.web.v1_0.controller;
 
+import org.bahmni.module.bahmnicore.service.PatientSaveLockService;
 import org.bahmni.module.bahmnicore.web.v1_0.VisitClosedException;
 import org.junit.Before;
 import org.junit.Test;
@@ -11,6 +12,8 @@ import org.openmrs.api.EncounterService;
 import org.openmrs.api.OrderEntryException;
 import org.openmrs.module.bahmniemrapi.encountertransaction.contract.BahmniEncounterSearchParameters;
 import org.openmrs.module.bahmniemrapi.encountertransaction.contract.BahmniEncounterTransaction;
+import org.openmrs.module.bahmniemrapi.encountertransaction.contract.BahmniObservation;
+import org.openmrs.module.bahmniemrapi.encountertransaction.exception.FormObsConflictException;
 import org.openmrs.module.bahmniemrapi.encountertransaction.mapper.BahmniEncounterTransactionMapper;
 import org.openmrs.module.bahmniemrapi.encountertransaction.service.BahmniEncounterTransactionService;
 import org.openmrs.module.emrapi.encounter.EmrEncounterService;
@@ -26,6 +29,9 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyBoolean;
+import static org.mockito.Matchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class BahmniEncounterControllerTest {
@@ -109,6 +115,99 @@ public class BahmniEncounterControllerTest {
         Map<String, String> errorBody = (Map<String, String>) responseBody.get("error");
 
         assertEquals("[Order.cannot.have.more.than.one]", errorBody.get("message"));
+    }
+
+    @Test
+    public void shouldReturnConflictWithCodeAndFieldPathsForFormObsConflict() throws Exception {
+        bahmniEncounterController = new BahmniEncounterController(encounterService, emrEncounterService, null, bahmniEncounterTransactionService, bahmniEncounterTransactionMapper);
+
+        FormObsConflictException exception = new FormObsConflictException(java.util.Arrays.asList("Form.1/1-0", "Form.1/2-0"));
+
+        ResponseEntity<Object> response = bahmniEncounterController.handleFormObsConflictException(exception);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        Map<String, Object> responseBody = (Map<String, Object>) response.getBody();
+        Map<String, Object> errorBody = (Map<String, Object>) responseBody.get("error");
+        assertEquals("FORM_OBS_CONFLICT", errorBody.get("code"));
+        assertEquals(java.util.Arrays.asList("Form.1/1-0", "Form.1/2-0"), errorBody.get("conflictingFieldPaths"));
+        assertEquals(exception.getMessage(), errorBody.get("message"));
+    }
+
+    @Test
+    public void shouldLockThePatientBeforeSavingFormObservations() throws Exception {
+        PatientSaveLockService lockService = controllerWithLockService();
+        BahmniEncounterTransaction transaction = transaction("patient-1", formObservation("Form.1/1-0"));
+        when(bahmniEncounterTransactionService.save(transaction)).thenReturn(transaction);
+
+        bahmniEncounterController.update(transaction);
+
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(lockService, bahmniEncounterTransactionService);
+        inOrder.verify(lockService).lock("patient-1");
+        inOrder.verify(bahmniEncounterTransactionService).save(transaction);
+    }
+
+    @Test
+    public void shouldLockWhenOnlyAGroupMemberIsAFormObservation() throws Exception {
+        PatientSaveLockService lockService = controllerWithLockService();
+        BahmniObservation group = new BahmniObservation();
+        group.setGroupMembers(java.util.Collections.singletonList(formObservation("Form.1/1/2-0")));
+        BahmniEncounterTransaction transaction = transaction("patient-1", group);
+        when(bahmniEncounterTransactionService.save(transaction)).thenReturn(transaction);
+
+        bahmniEncounterController.update(transaction);
+
+        verify(lockService).lock("patient-1");
+    }
+
+    @Test
+    public void shouldNotLockWhenThereAreNoFormObservations() throws Exception {
+        PatientSaveLockService lockService = controllerWithLockService();
+        BahmniEncounterTransaction transaction = transaction("patient-1", new BahmniObservation());
+        when(bahmniEncounterTransactionService.save(transaction)).thenReturn(transaction);
+
+        bahmniEncounterController.update(transaction);
+
+        verify(lockService, never()).lock(anyString());
+    }
+
+    @Test
+    public void shouldNotLockWithoutAPatientUuid() throws Exception {
+        PatientSaveLockService lockService = controllerWithLockService();
+        BahmniEncounterTransaction transaction = transaction(null, formObservation("Form.1/1-0"));
+        when(bahmniEncounterTransactionService.save(transaction)).thenReturn(transaction);
+
+        bahmniEncounterController.update(transaction);
+
+        verify(lockService, never()).lock(anyString());
+    }
+
+    @Test
+    public void shouldStillSaveWithoutALockServiceForBackwardCompatibility() throws Exception {
+        bahmniEncounterController = new BahmniEncounterController(encounterService, emrEncounterService, null, bahmniEncounterTransactionService, bahmniEncounterTransactionMapper);
+        BahmniEncounterTransaction transaction = transaction("patient-1", formObservation("Form.1/1-0"));
+        when(bahmniEncounterTransactionService.save(transaction)).thenReturn(transaction);
+
+        assertEquals(transaction, bahmniEncounterController.update(transaction));
+    }
+
+    private PatientSaveLockService controllerWithLockService() {
+        PatientSaveLockService lockService = org.mockito.Mockito.mock(PatientSaveLockService.class);
+        bahmniEncounterController = new BahmniEncounterController(encounterService, emrEncounterService, null, bahmniEncounterTransactionService, bahmniEncounterTransactionMapper);
+        bahmniEncounterController.setPatientSaveLockService(lockService);
+        return lockService;
+    }
+
+    private BahmniObservation formObservation(String formFieldPath) {
+        BahmniObservation observation = new BahmniObservation();
+        observation.setFormFieldPath(formFieldPath);
+        return observation;
+    }
+
+    private BahmniEncounterTransaction transaction(String patientUuid, BahmniObservation... observations) {
+        BahmniEncounterTransaction transaction = new BahmniEncounterTransaction();
+        transaction.setPatientUuid(patientUuid);
+        transaction.setObservations(java.util.Arrays.asList(observations));
+        return transaction;
     }
 
 }

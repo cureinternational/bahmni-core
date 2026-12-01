@@ -5,6 +5,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.openmrs.Encounter;
 import org.openmrs.EncounterType;
 import org.openmrs.Patient;
+import org.openmrs.Provider;
 import org.openmrs.Visit;
 import org.openmrs.VisitType;
 import org.openmrs.api.EncounterService;
@@ -26,6 +27,7 @@ import org.openmrs.module.bahmniemrapi.encountertransaction.service.BahmniEncoun
 import org.openmrs.module.bahmniemrapi.encountertransaction.service.RetrospectiveEncounterTransactionService;
 import org.openmrs.module.bahmniemrapi.encountertransaction.service.VisitIdentificationHelper;
 import org.openmrs.module.bahmniemrapi.encountertransaction.service.VisitMatcher;
+import org.openmrs.module.bahmniemrapi.encountertransaction.validator.FormObsConflictChecker;
 import org.bahmni.module.bahmnicommons.api.visitlocation.BahmniVisitLocationService;
 import org.openmrs.module.emrapi.encounter.EmrEncounterService;
 import org.openmrs.module.emrapi.encounter.EncounterParameters;
@@ -40,6 +42,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Transactional
 public class BahmniEncounterTransactionServiceImpl extends BaseOpenmrsService implements BahmniEncounterTransactionService {
@@ -124,6 +127,7 @@ public class BahmniEncounterTransactionServiceImpl extends BaseOpenmrsService im
         setVisitTypeUuid(visitMatcher, bahmniEncounterTransaction);
         setVisitLocationToEncounterTransaction(bahmniEncounterTransaction);
 
+        verifyNoFormObsConflictWithSessionEncounter(bahmniEncounterTransaction, patient);
         EncounterTransaction encounterTransaction = emrEncounterService.save(bahmniEncounterTransaction.toEncounterTransaction());
         //Get the saved encounter transaction from emr-api
         String encounterUuid = encounterTransaction.getEncounterUuid();
@@ -136,6 +140,76 @@ public class BahmniEncounterTransactionServiceImpl extends BaseOpenmrsService im
         }
         bahmniVisitAttributeService.save(currentEncounter);
         return bahmniEncounterTransactionMapper.map(updatedEncounterTransaction, includeAll);
+    }
+
+    /**
+     * A save that names no encounter is still written to the encounter of the current session, if there is one: emrapi
+     * finds it with the same visit and encounter matching used here. The duplicate form observation check therefore has
+     * to run against that encounter too, otherwise a form saved for the first time from two tabs is saved twice.
+     */
+    void verifyNoFormObsConflictWithSessionEncounter(BahmniEncounterTransaction bahmniEncounterTransaction, Patient patient) {
+        if (StringUtils.isNotBlank(bahmniEncounterTransaction.getEncounterUuid())
+                || !FormObsConflictChecker.hasFormObservations(bahmniEncounterTransaction.getObservations())) {
+            return;
+        }
+        Encounter sessionEncounter = findSessionEncounter(bahmniEncounterTransaction, patient);
+        if (sessionEncounter != null) {
+            FormObsConflictChecker.verify(bahmniEncounterTransaction, sessionEncounter);
+        }
+    }
+
+    private Encounter findSessionEncounter(BahmniEncounterTransaction bahmniEncounterTransaction, Patient patient) {
+        try {
+            Visit visit = findVisitForSave(bahmniEncounterTransaction, patient);
+            if (visit == null) {
+                return null;
+            }
+            Date encounterDateTime = bahmniEncounterTransaction.getEncounterDateTime() != null
+                    ? bahmniEncounterTransaction.getEncounterDateTime() : new Date();
+            EncounterParameters encounterParameters = EncounterParameters.instance()
+                    .setPatient(patient)
+                    .setEncounterType(encounterService.getEncounterTypeByUuid(bahmniEncounterTransaction.getEncounterTypeUuid()))
+                    .setProviders(findProviders(bahmniEncounterTransaction))
+                    .setLocation(locationService.getLocationByUuid(bahmniEncounterTransaction.getLocationUuid()))
+                    .setEncounterDateTime(encounterDateTime)
+                    .setContext(bahmniEncounterTransaction.getContext());
+            return encounterSessionMatcher.findEncounter(visit, encounterParameters);
+        } catch (RuntimeException e) {
+            // This is only an early look. If the encounter cannot be determined here (for example the matcher finds
+            // more than one), the save itself reports it exactly as before.
+            return null;
+        }
+    }
+
+    /** The visit emrapi will use: the one named in the request, else the patient's first active visit at the visit location. */
+    private Visit findVisitForSave(BahmniEncounterTransaction bahmniEncounterTransaction, Patient patient) {
+        if (StringUtils.isNotBlank(bahmniEncounterTransaction.getVisitUuid())) {
+            return visitService.getVisitByUuid(bahmniEncounterTransaction.getVisitUuid());
+        }
+        List<Visit> activeVisits = visitService.getActiveVisitsByPatient(patient);
+        if (activeVisits == null || activeVisits.isEmpty()) {
+            return null;
+        }
+        String visitLocationUuid = bahmniVisitLocationService.getVisitLocationUuid(bahmniEncounterTransaction.getLocationUuid());
+        if (visitLocationUuid == null) {
+            return activeVisits.get(0);
+        }
+        for (Visit visit : activeVisits) {
+            if (visit.getLocation() != null && visitLocationUuid.equals(visit.getLocation().getUuid())) {
+                return visit;
+            }
+        }
+        return null;
+    }
+
+    private Set<Provider> findProviders(BahmniEncounterTransaction bahmniEncounterTransaction) {
+        Set<Provider> providers = new HashSet<>();
+        if (bahmniEncounterTransaction.getProviders() != null) {
+            for (EncounterTransaction.Provider provider : bahmniEncounterTransaction.getProviders()) {
+                providers.add(providerService.getProviderByUuid(provider.getUuid()));
+            }
+        }
+        return providers;
     }
 
     private void setEncounterTypeUuid(BahmniEncounterTransaction bahmniEncounterTransaction) {
